@@ -1,4 +1,6 @@
 import os
+import time
+import asyncio
 import httpx
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -14,22 +16,50 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ALPENGLOW_RPC_URL = os.getenv("ALPENGLOW_RPC_URL", "http://rpc.ooze.run:8899")
-NETWORK_NAME = os.getenv("NETWORK_NAME", "alpenglow")
+# Cluster to watch. Defaults to Solana mainnet's public RPC. The public endpoint is rate-limited and not meant for
+# production: for steady traffic set RPC_URL to a keyed endpoint (e.g. Helius). RPC_URL never reaches the browser.
+# To go back to Alpenglow: RPC_URL=http://rpc.ooze.run:8899 CLUSTER=alpenglow
+RPC_URL = os.getenv("RPC_URL", "https://api.mainnet-beta.solana.com")
+CLUSTER = os.getenv("CLUSTER", "mainnet")
 MY_IDENTITY = os.getenv("MY_IDENTITY", "84zEgKV9w9B2C5h3Ahx61iZTRzU3wVrxJeBYmM9i1ggz")
 
+# Every visitor polls every 10 s; one shared answer per CACHE_SECS keeps the RPC load flat however many people watch.
+CACHE_SECS = float(os.getenv("CACHE_SECS", "8"))
+_cache: dict = {}
+_locks: dict = {}
+
+async def cached(key: str, fn, ttl: float = CACHE_SECS):
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < ttl:
+        return hit[1]
+    lock = _locks.setdefault(key, asyncio.Lock())
+    async with lock:  # concurrent visitors wait for one fetch instead of each sending their own
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+        val = await fn()
+        if not (isinstance(val, dict) and "error" in val):  # never cache a failure
+            _cache[key] = (time.monotonic(), val)
+        return val
+
 async def rpc(method: str, params: list = [], url: str = None):
-    async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.post(url or ALPENGLOW_RPC_URL, json={
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.post(url or RPC_URL, json={
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params
         })
-        return r.json().get("result")
+        j = r.json()
+        if j.get("error"):
+            raise RuntimeError(j["error"].get("message", "rpc error"))
+        return j.get("result")
 
 @app.get("/api/network")
 async def get_network():
+    return await cached("network", _network)
+
+async def _network():
     try:
         slot = await rpc("getSlot")
         epoch_info = await rpc("getEpochInfo")
@@ -44,23 +74,28 @@ async def get_network():
         elif epoch_info and epoch_info.get("slotsPerSecond"):
             slot_speed = round(epoch_info["slotsPerSecond"], 2)
         return {
-            "network": NETWORK_NAME,
+            "network": CLUSTER,
             "slot": slot,
             "epoch": epoch_info.get("epoch"),
             "slot_index": epoch_info.get("slotIndex"),
             "slots_in_epoch": epoch_info.get("slotsInEpoch"),
             "slot_speed": slot_speed,
             "tps": tps,
-            "rpc": ALPENGLOW_RPC_URL
         }
 
     except Exception as e:
         return {"error": str(e)}
 
+async def vote_accounts_cached():
+    return await cached("vote_accounts", lambda: rpc("getVoteAccounts"))
+
 @app.get("/api/validators")
 async def get_validators():
+    return await cached("validators", _validators)
+
+async def _validators():
     try:
-        vote_accounts = await rpc("getVoteAccounts")
+        vote_accounts = await vote_accounts_cached()
         current = vote_accounts.get("current", [])
         delinquent = vote_accounts.get("delinquent", [])
 
@@ -97,7 +132,7 @@ async def get_validators():
 @app.get("/api/validator/{vote_account}")
 async def get_validator_detail(vote_account: str):
     try:
-        vote_accounts = await rpc("getVoteAccounts")
+        vote_accounts = await vote_accounts_cached()
         epoch_info = await rpc("getEpochInfo")
         current = vote_accounts.get("current", [])
         delinquent = vote_accounts.get("delinquent", [])
@@ -155,10 +190,13 @@ async def get_validator_detail(vote_account: str):
                     next_leader_in = upcoming[0] - abs_slot
                 # pull the most recent produced leader slot that has a block
                 for s in produced_past[:5]:
-                    blk = await rpc("getBlock", [s, {
-                        "encoding": "json", "maxSupportedTransactionVersion": 0,
-                        "transactionDetails": "full", "rewards": False
-                    }])
+                    try:  # a skipped slot has no block: try the next one
+                        blk = await rpc("getBlock", [s, {
+                            "encoding": "json", "maxSupportedTransactionVersion": 1,
+                            "transactionDetails": "full", "rewards": False
+                        }])
+                    except Exception:
+                        continue
                     if blk and blk.get("transactions"):
                         txs = blk["transactions"]
                         total_fee = sum(t.get("meta", {}).get("fee", 0) for t in txs)

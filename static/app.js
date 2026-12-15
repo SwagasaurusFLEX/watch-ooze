@@ -1,4 +1,4 @@
-/* WATCH OOZE — frontend logic (Alpenglow cluster) */
+/* WATCH OOZE — frontend logic (cluster set by the server: mainnet by default) */
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -100,7 +100,7 @@ function renderAll(netPayload, valPayload) {
 
   // network name
   const netEl = $('#net-foot');
-  if (netEl) netEl.textContent = (netPayload.network || 'alpenglow').toUpperCase();
+  if (netEl) netEl.textContent = (netPayload.network || 'mainnet').toUpperCase();
   const tpsEl = $('#meta-tps');
   if (tpsEl && netPayload.slot_index != null && netPayload.slots_in_epoch) {
     const pct = ((netPayload.slot_index / netPayload.slots_in_epoch) * 100).toFixed(1);
